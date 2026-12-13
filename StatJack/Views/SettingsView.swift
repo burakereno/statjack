@@ -2,7 +2,6 @@ import SwiftUI
 
 /// Settings view with native Toggle switches
 struct SettingsView: View {
-    let monitor: SystemMonitor
     @Bindable var settings = AppSettings.shared
     @Bindable private var updater = UpdateChecker.shared
 
@@ -18,8 +17,19 @@ struct SettingsView: View {
                     title: "Launch at Login",
                     subtitle: "Start StatJack automatically when you log in",
                     icon: "power",
-                    isOn: $settings.launchAtLogin
+                    isOn: $settings.launchAtLogin,
+                    disabled: settings.loginStatus == .notFound
                 )
+                if settings.loginStatus == .requiresApproval {
+                    Button("Allow StatJack in Login Items", action: settings.openLoginItems)
+                        .font(.caption)
+                } else if settings.loginStatus == .notFound {
+                    Text("Move StatJack to Applications to start it at login.")
+                        .font(.caption)
+                }
+                if let error = settings.loginError {
+                    Text(error).font(.caption).foregroundStyle(.red)
+                }
             }
 
             MetricCardView(title: "Dock", systemImage: AppIcons.dock, showIcon: false) {
@@ -142,7 +152,7 @@ struct SettingsView: View {
                     }
                     alertRow(
                         title: "CPU Alert",
-                        subtitle: "Notify when CPU exceeds threshold",
+                        subtitle: "Alert at or above this CPU usage",
                         icon: AppIcons.cpu,
                         isOn: $settings.cpuAlertEnabled,
                         threshold: $settings.cpuAlertThreshold
@@ -152,7 +162,7 @@ struct SettingsView: View {
 
                     alertRow(
                         title: "RAM Alert",
-                        subtitle: "Notify when memory exceeds threshold",
+                        subtitle: "Alert at or above this RAM usage",
                         icon: AppIcons.ram,
                         isOn: $settings.ramAlertEnabled,
                         threshold: $settings.ramAlertThreshold
@@ -162,7 +172,7 @@ struct SettingsView: View {
 
                     alertRow(
                         title: "Disk Alert",
-                        subtitle: "Based on used space, including purgeable files",
+                        subtitle: "Used space includes purgeable files",
                         icon: AppIcons.disk,
                         isOn: $settings.diskAlertEnabled,
                         threshold: $settings.diskAlertThreshold
@@ -181,7 +191,7 @@ struct SettingsView: View {
                 systemImage: AppIcons.about,
                 showIcon: false,
                 headerAccessory: {
-                    updateCheckButton
+                    if updater.checksEnabled { updateCheckButton }
                 }
             ) {
                 HStack {
@@ -205,6 +215,7 @@ struct SettingsView: View {
                 }
             }
         }
+        .onAppear { settings.refreshLoginStatus() }
     }
 
     private var updateCheckButton: some View {
@@ -228,14 +239,10 @@ struct SettingsView: View {
         .buttonStyle(.plain)
         .frame(width: 86, height: 24)
         .contentShape(Rectangle())
-        .disabled(updater.isChecking)
+        .disabled(updater.isChecking || updater.isDownloading || updater.installing)
         .help(updater.isChecking ? "Checking for Updates" : "Check for Updates")
         .animation(.snappy(duration: 0.18), value: updater.isChecking)
         .animation(.snappy(duration: 0.18), value: updater.lastCheckCompletedAt)
-        .onHover { hovering in
-            if hovering && !updater.isChecking { NSCursor.pointingHand.push() }
-            else { NSCursor.pop() }
-        }
     }
 
     private var updateCheckButtonTitle: String {
@@ -285,13 +292,13 @@ struct SettingsView: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text("Menu Bar Refresh")
                     .font(.system(size: 12, weight: .medium))
-                Text("Update visible menu bar metrics when StatJack is closed")
+                Text("Refresh live metrics when the panel is closed")
                     .font(.system(size: 10))
                     .foregroundStyle(.tertiary)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            Picker("", selection: $settings.menuBarRefreshInterval) {
+            Picker("Menu bar refresh interval", selection: $settings.menuBarRefreshInterval) {
                 ForEach(MenuBarRefreshInterval.allCases) { interval in
                     Text(interval.title).tag(interval)
                 }
@@ -323,7 +330,7 @@ struct SettingsView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            Picker("", selection: $settings.dockBadgeMetric) {
+            Picker("Dock badge metric", selection: $settings.dockBadgeMetric) {
                 ForEach(DockBadgeMetric.allCases) { metric in
                     Text(metric.title).tag(metric)
                 }
@@ -359,41 +366,28 @@ struct SettingsView: View {
         isOn: Binding<Bool>,
         disabled: Bool = false
     ) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            Image(systemName: icon)
-                .font(.system(size: 14, weight: .regular))
-                .foregroundStyle(disabled ? .tertiary : .secondary)
-                .frame(width: 20, alignment: .center)
-
-            VStack(alignment: .leading, spacing: 1) {
-                Text(title)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(disabled ? .tertiary : .primary)
-                Text(subtitle)
-                    .font(.system(size: 10))
-                    .foregroundStyle(.tertiary)
+        Toggle(isOn: isOn) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: icon)
+                    .font(.system(size: 14))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 20)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(title).font(.system(size: 12, weight: .medium))
+                    Text(subtitle).font(.system(size: 10)).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            Spacer(minLength: 0)
-
-            Toggle("", isOn: isOn)
-                .toggleStyle(.switch)
-                .controlSize(.small)
-                .labelsHidden()
-                .disabled(disabled)
-                .allowsHitTesting(false)
+            .contentShape(Rectangle())
         }
+        .toggleStyle(.switch)
+        .controlSize(.small)
+        .accessibilityLabel(title)
+        .accessibilityHint(subtitle)
+        .disabled(disabled)
         .padding(.vertical, 4)
-        .contentShape(Rectangle())
-        .onTapGesture {
-            guard !disabled else { return }
-            isOn.wrappedValue.toggle()
-        }
-        .onHover { hovering in
-            if hovering && !disabled { NSCursor.pointingHand.push() }
-            else { NSCursor.pop() }
-        }
     }
 
     // MARK: - Alert Row
@@ -406,47 +400,50 @@ struct SettingsView: View {
         threshold: Binding<Double>
     ) -> some View {
         VStack(spacing: 4) {
-            HStack(alignment: .top, spacing: 10) {
-                Image(systemName: icon)
-                    .font(.system(size: 14, weight: .regular))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 20, alignment: .center)
-
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(title)
-                        .font(.system(size: 12, weight: .medium))
-                    Text(subtitle)
-                        .font(.system(size: 10))
-                        .foregroundStyle(.tertiary)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                Spacer(minLength: 0)
-
-                Toggle("", isOn: isOn)
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
-                    .labelsHidden()
-                    .allowsHitTesting(false)
-            }
-            .contentShape(Rectangle())
-            .onTapGesture { isOn.wrappedValue.toggle() }
-
+            toggleRow(title: title, subtitle: subtitle, icon: icon, isOn: isOn)
             if isOn.wrappedValue {
-                HStack(spacing: 8) {
-                    Slider(value: threshold, in: 0...100, step: 5)
-                        .controlSize(.small)
-                    Text("\(Int(threshold.wrappedValue))%")
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 32, alignment: .trailing)
-                }
-                .padding(.leading, 30)
-                .transition(.opacity.combined(with: .move(edge: .top)))
+                ThresholdSlider(title: title, threshold: threshold)
+                    .padding(.leading, 30)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
-        .padding(.vertical, 4)
         .animation(.snappy(duration: 0.18), value: isOn.wrappedValue)
     }
+}
 
+private struct ThresholdSlider: View {
+    let title: String
+    @Binding var threshold: Double
+    @State private var draft: Double?
+    @State private var editing = false
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Slider(value: Binding(
+                get: { draft ?? threshold },
+                set: { value in
+                    if editing { draft = value } else { threshold = value }
+                }
+            ), in: 5...100, step: 5) {
+                Text("\(title) threshold")
+            } onEditingChanged: { changing in
+                editing = changing
+                if !changing { commit() }
+            }
+            .labelsHidden()
+            .controlSize(.small)
+            .accessibilityValue("\(Int(draft ?? threshold)) percent")
+            Text("\(Int(draft ?? threshold))%")
+                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .frame(width: 32, alignment: .trailing)
+                .accessibilityHidden(true)
+        }
+        .onDisappear { commit() }
+    }
+
+    private func commit() {
+        if let draft { threshold = draft }
+        draft = nil
+    }
 }

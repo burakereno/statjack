@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct SparklineView: View {
-    let values: [Double]
+    let values: [MetricPoint]
     let color: Color
     var maxValue: Double? = nil
     var height: CGFloat = 22
@@ -34,16 +34,15 @@ struct SparklineView: View {
     }
 
     private func sparklinePath(in size: CGSize) -> Path {
-        let count = values.count
-        let span = max(1, count - 1)
-        let stepX = size.width / CGFloat(span)
-        let upperBound = maxValue ?? max(values.max() ?? 1, 1)
+        guard let first = values.first, let last = values.last else { return Path() }
+        let span = max(last.time - first.time, 0.000001)
+        let upperBound = maxValue ?? max(values.map(\.value).max() ?? 1, 1)
         let bound = max(upperBound, 0.0001)
 
         var path = Path()
-        for (index, value) in values.enumerated() {
-            let x = CGFloat(index) * stepX
-            let normalized = min(max(value / bound, 0), 1)
+        for (index, point) in values.enumerated() {
+            let x = size.width * (point.time - first.time) / span
+            let normalized = min(max(point.value / bound, 0), 1)
             let y = size.height - CGFloat(normalized) * size.height
             if index == 0 {
                 path.move(to: CGPoint(x: x, y: y))

@@ -16,6 +16,14 @@ struct MonitorCalculationTests {
     }
 
     @Test
+    func exactCPUThresholdDoesNotRoundDown() {
+        let monitor = CPUMonitor()
+        monitor.apply(.init(cores: [.init(user: 0, system: 0, idle: 0, nice: 0)]))
+        monitor.apply(.init(cores: [.init(user: 7, system: 92, idle: 11, nice: 0)]))
+        #expect(monitor.totalUsage == 90)
+    }
+
+    @Test
     func cpuTicksCanCrossTheSignBitAndWrap() {
         let monitor = CPUMonitor()
         monitor.apply(.init(cores: [.init(user: .max - 3, system: 2_147_483_646, idle: 12, nice: 0)]))
@@ -33,6 +41,35 @@ struct MonitorCalculationTests {
         #expect(monitor.networkUsage.uploadSpeed == 100)
         #expect(monitor.networkUsage.totalDownloaded == 400)
         #expect(monitor.networkUsage.totalUploaded == 200)
+    }
+
+    @Test
+    func pausedMeasurementsKeepBytesButDiscardOldRate() {
+        let monitor = NetworkMonitor()
+        func sample(_ bytes: UInt64, _ time: Double) {
+            monitor.apply(.init(interfaces: ["en0": .init(bytesIn: bytes, bytesOut: 0)], timestamp: time))
+        }
+        sample(100, 0)
+        sample(200, 1)
+        monitor.pause()
+        sample(800, 601)
+        #expect(monitor.hasSpeed == false)
+        #expect(monitor.networkUsage.downloadSpeed == 0)
+        #expect(monitor.networkUsage.totalDownloaded == 700)
+        sample(840, 603)
+        #expect(monitor.hasSpeed)
+        #expect(monitor.networkUsage.downloadSpeed == 20)
+    }
+
+    @Test
+    func pausedCPUAndUnchangedCountersDoNotEmitSamples() {
+        let monitor = CPUMonitor()
+        let sample = CPUSample(cores: [.init(user: 12, system: 23, idle: 30, nice: 0)])
+        #expect(monitor.apply(sample) == false)
+        #expect(monitor.apply(sample) == false)
+        monitor.resetBaseline()
+        #expect(monitor.apply(sample) == false)
+        #expect(monitor.hasReading == false)
     }
 
     @Test

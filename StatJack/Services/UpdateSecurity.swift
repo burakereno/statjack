@@ -46,6 +46,15 @@ enum UpdateSecurity {
         expectedBundleIdentifier: String,
         expectedTeamIdentifier: String = burakTeamIdentifier
     ) throws {
+        try validate(manifest: manifest, expectedVersion: expectedVersion, expectedAsset: expectedAsset,
+                     expectedBundleIdentifier: expectedBundleIdentifier, expectedTeamIdentifier: expectedTeamIdentifier)
+        guard try sha256(of: artifactURL) == manifest.sha256.lowercased() else {
+            throw UpdateSecurityError.checksumMismatch
+        }
+    }
+
+    static func validate(manifest: UpdateManifest, expectedVersion: String, expectedAsset: String,
+                         expectedBundleIdentifier: String, expectedTeamIdentifier: String = burakTeamIdentifier) throws {
         guard manifest.version == expectedVersion else {
             throw UpdateSecurityError.versionMismatch
         }
@@ -60,11 +69,8 @@ enum UpdateSecurity {
         }
 
         let expectedHash = manifest.sha256.lowercased()
-        guard expectedHash.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil else {
+        guard expectedHash.utf8.count == 64, expectedHash.allSatisfy({ $0.isASCII && $0.isHexDigit }) else {
             throw UpdateSecurityError.invalidChecksum
-        }
-        guard try sha256(of: artifactURL) == expectedHash else {
-            throw UpdateSecurityError.checksumMismatch
         }
     }
 
@@ -99,8 +105,10 @@ enum UpdateSecurity {
         )
 
         let process = Process()
-        process.executableURL = scriptURL
+        let lock = targetURL.deletingLastPathComponent().appendingPathComponent(".StatJack.install.lock")
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/lockf")
         process.arguments = [
+            "-s", "-t", "0", lock.path, scriptURL.path,
             String(parentPID),
             dmgURL.path,
             targetURL.path,
@@ -119,6 +127,7 @@ enum UpdateSecurity {
     private static let installerScript = #"""
     #!/bin/bash
     set -uo pipefail
+    umask 077
 
     PARENT_PID="$1"
     DMG="$2"
@@ -135,8 +144,12 @@ enum UpdateSecurity {
     LOG="$WORK_DIR/install.log"
     MOUNT_POINT="$WORK_DIR/mount"
     TARGET_PARENT="$(/usr/bin/dirname "$TARGET")"
-    STAGED_APP="$TARGET_PARENT/.$EXECUTABLE_NAME.update.$.app"
-    BACKUP_APP="$TARGET_PARENT/.$EXECUTABLE_NAME.previous.$.app"
+    STAGING_ROOT=""
+    STAGED_APP=""
+    ORIGINAL_ID=""
+    NEW_ID=""
+    PARENT_EXITED=0
+    COMMITTED=0
     MOUNT_ATTACHED=0
 
     exec >"$LOG" 2>&1
@@ -149,27 +162,51 @@ enum UpdateSecurity {
         /bin/rmdir "$MOUNT_POINT" 2>/dev/null || true
     }
 
-    restore_backup() {
-        if [ -d "$BACKUP_APP" ]; then
-            /bin/rm -rf "$TARGET"
-            /bin/mv "$BACKUP_APP" "$TARGET" 2>/dev/null || true
-        fi
+    bundle_id_on_disk() {
+        /usr/bin/stat -f '%d:%i' "$1" 2>/dev/null
     }
 
     rollback() {
+        # After a swap, this transaction's staging path is the only backup.
+        local target_id backup_id
+        local BACKUP_APP="$STAGED_APP"
+        target_id=$(bundle_id_on_disk "$TARGET") || return 1
+        if [ "$target_id" = "$ORIGINAL_ID" ]; then return 0; fi
+        [ -n "$NEW_ID" ] && [ "$target_id" = "$NEW_ID" ] || return 1
+        backup_id=$(bundle_id_on_disk "$BACKUP_APP") || return 1
+        [ "$backup_id" = "$ORIGINAL_ID" ] || return 1
+        "$TARGET/Contents/MacOS/StatJackSwap" "$TARGET" "$BACKUP_APP" || return 1
+        [ "$(bundle_id_on_disk "$TARGET")" = "$ORIGINAL_ID" ]
+    }
+
+    finish() {
+        trap - EXIT
+        trap '' HUP INT TERM
         cleanup_mount
-        /bin/rm -rf "$STAGED_APP"
-        restore_backup
-        if [ -d "$TARGET" ]; then
-            /usr/bin/open "$TARGET" 2>/dev/null || true
+        if [ "$COMMITTED" = 1 ]; then
+            /bin/rm -rf "$STAGING_ROOT"
+            /bin/rm -rf "$WORK_DIR"
+        elif [ -n "$STAGING_ROOT" ]; then
+            if rollback; then
+                /bin/rm -rf "$STAGING_ROOT"
+                if [ "$PARENT_EXITED" = 1 ]; then /usr/bin/open "$TARGET" || true; fi
+            else
+                echo "[install] Recovery needed. Copies retained in $STAGING_ROOT"
+            fi
         fi
     }
 
     fail() {
         echo "[install] error: $*"
-        rollback
+        printf '%s\n' "$*" > "$WORK_DIR/error"
         exit 1
     }
+
+    trap 'finish' EXIT
+    trap 'exit 1' HUP INT TERM
+    ORIGINAL_ID=$(bundle_id_on_disk "$TARGET") || fail "Installed app missing"
+    STAGING_ROOT=$(/usr/bin/mktemp -d "$TARGET_PARENT/.StatJack.update.XXXXXXXX") || fail "Unable to stage in Applications"
+    STAGED_APP="$STAGING_ROOT/$APP_BUNDLE_NAME"
 
     verify_app() {
         local app="$1"
@@ -193,17 +230,6 @@ enum UpdateSecurity {
         /usr/sbin/spctl --assess --type execute --verbose=4 "$app" || fail "Gatekeeper rejected app"
     }
 
-    echo "[install] waiting for parent $PARENT_PID"
-    for _ in $(/usr/bin/seq 1 50); do
-        /bin/kill -0 "$PARENT_PID" 2>/dev/null || break
-        /bin/sleep 0.1
-    done
-    if /bin/kill -0 "$PARENT_PID" 2>/dev/null; then
-        /bin/kill "$PARENT_PID" 2>/dev/null || true
-        /bin/sleep 0.5
-    fi
-    /bin/kill -0 "$PARENT_PID" 2>/dev/null && fail "parent app did not exit"
-
     ACTUAL_SHA256=$(/usr/bin/shasum -a 256 "$DMG" | /usr/bin/awk '{print $1}') || fail "could not hash DMG"
     [ "$ACTUAL_SHA256" = "$EXPECTED_SHA256" ] || fail "DMG SHA-256 mismatch"
 
@@ -214,20 +240,37 @@ enum UpdateSecurity {
     /usr/sbin/spctl --assess --type open --context context:primary-signature --verbose=4 "$DMG" || fail "Gatekeeper rejected DMG"
 
     /bin/mkdir -p "$MOUNT_POINT" || fail "could not create mount point"
-    /usr/bin/hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$MOUNT_POINT" "$DMG" || fail "could not mount DMG"
     MOUNT_ATTACHED=1
+    /usr/bin/hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$MOUNT_POINT" "$DMG" || fail "could not mount DMG"
 
     SOURCE_APP="$MOUNT_POINT/$APP_BUNDLE_NAME"
     verify_app "$SOURCE_APP"
 
-    /bin/rm -rf "$STAGED_APP" "$BACKUP_APP"
     /usr/bin/ditto "$SOURCE_APP" "$STAGED_APP" || fail "could not stage app"
     verify_app "$STAGED_APP"
 
-    if [ -d "$TARGET" ]; then
-        /bin/mv "$TARGET" "$BACKUP_APP" || fail "could not create backup"
-    fi
-    /bin/mv "$STAGED_APP" "$TARGET" || fail "could not install staged app"
+    [ -x "$STAGED_APP/Contents/MacOS/StatJackSwap" ] || fail "Missing update helper"
+    NEW_ID=$(bundle_id_on_disk "$STAGED_APP") || fail "Could not identify the staged app"
+    current_version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$TARGET/Contents/Info.plist") || fail "Could not read current version"
+    /usr/bin/awk -v old="$current_version" -v new="$EXPECTED_VERSION" 'BEGIN {
+        if (split(old,a,"[.]") != 3 || split(new,b,"[.]") != 3) exit 1
+        for (i = 1; i <= 3; i++) {
+            if (a[i] !~ /^[0-9]+$/ || b[i] !~ /^[0-9]+$/) exit 1
+            if (a[i]+0 != b[i]+0) exit (a[i]+0 < b[i]+0 ? 0 : 1)
+        }
+        exit 1
+    }' || fail "This update is no longer newer than the installed app"
+
+    # Keep the current app open through staging and all signature checks.
+    /usr/bin/touch "$WORK_DIR/ready" || fail "Unable to signal readiness"
+    for _ in $(/usr/bin/seq 1 150); do
+        /bin/kill -0 "$PARENT_PID" 2>/dev/null || break
+        /bin/sleep 0.1
+    done
+    /bin/kill -0 "$PARENT_PID" 2>/dev/null && fail "StatJack did not quit"
+    PARENT_EXITED=1
+    [ "$(bundle_id_on_disk "$TARGET")" = "$ORIGINAL_ID" ] || fail "The installed app changed"
+    "$STAGED_APP/Contents/MacOS/StatJackSwap" "$TARGET" "$STAGED_APP" || fail "Could not exchange apps"
 
     installed_version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$TARGET/Contents/Info.plist") || fail "could not read installed version"
     [ "$installed_version" = "$EXPECTED_VERSION" ] || fail "installed version mismatch"
@@ -245,10 +288,9 @@ enum UpdateSecurity {
     done
     [ "$LAUNCHED" = "1" ] || fail "new app did not launch"
 
-    /bin/rm -rf "$BACKUP_APP"
-    cleanup_mount
-    /bin/rm -f "$DMG"
-    /bin/rm -rf "$WORK_DIR"
+    COMMITTED=1
+    trap - EXIT
+    finish
     exit 0
     """#
 }

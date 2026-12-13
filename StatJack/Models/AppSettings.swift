@@ -40,6 +40,16 @@ enum MenuBarRefreshInterval: Double, CaseIterable, Identifiable, Sendable {
     }
 }
 
+enum AlertMetric: String { case cpu, ram, disk }
+
+protocol LoginItemService {
+    var status: SMAppService.Status { get }
+    func register() throws
+    func unregister() throws
+}
+
+extension SMAppService: LoginItemService {}
+
 enum AlertPermission {
     case unknown, allowed, blocked
 }
@@ -52,9 +62,6 @@ final class AppSettings {
 
     @ObservationIgnored
     private let defaults: UserDefaults
-
-    @ObservationIgnored
-    private var isRevertingLaunchAtLogin = false
 
     /// If true, show only the gauge icon — all other toggles disabled
     var iconOnly: Bool {
@@ -97,7 +104,7 @@ final class AppSettings {
     }
 
     var needsDiskMonitoring: Bool {
-        (!iconOnly && (showDisk || showDiskFree)) || diskAlertEnabled
+        (!iconOnly && (showDisk || showDiskFree)) || (diskAlertEnabled && alertPermission != .blocked)
     }
 
     /// Show network speed in menu bar
@@ -156,41 +163,61 @@ final class AppSettings {
         }
     }
 
-    /// Launch StatJack automatically when you log in
+    @ObservationIgnored private let loginService: any LoginItemService
+    private(set) var loginStatus: SMAppService.Status
+    private(set) var loginError: String?
+
     var launchAtLogin: Bool {
-        didSet {
-            guard !isRevertingLaunchAtLogin else { return }
-            if applyLaunchAtLogin(launchAtLogin) {
-                defaults.set(launchAtLogin, forKey: "launchAtLogin")
-            } else {
-                let actual = Self.isLaunchAtLoginEnabled
-                defaults.set(actual, forKey: "launchAtLogin")
-                if launchAtLogin != actual {
-                    isRevertingLaunchAtLogin = true
-                    launchAtLogin = actual
-                    isRevertingLaunchAtLogin = false
+        get { loginStatus == .enabled || loginStatus == .requiresApproval }
+        set {
+            let service = loginService
+            loginError = nil
+            do {
+                if newValue && service.status == .notRegistered {
+                    try service.register()
+                } else if !newValue && [.enabled, .requiresApproval].contains(service.status) {
+                    try service.unregister()
                 }
+            } catch {
+                loginError = error.localizedDescription
             }
+            refreshLoginStatus()
         }
+    }
+
+    func refreshLoginStatus() {
+        loginStatus = loginService.status
+    }
+
+    func openLoginItems() {
+        SMAppService.openSystemSettingsLoginItems()
     }
 
     private(set) var alertPermission: AlertPermission = .unknown
     @ObservationIgnored private var permissionRequestInFlight = false
-    @ObservationIgnored private var permissionGeneration = 0
+    @ObservationIgnored private var pendingAuthorization = false
 
     var wantsAlerts: Bool { cpuAlertEnabled || ramAlertEnabled || diskAlertEnabled }
 
     func refreshAlertPermission(ask: Bool = false) {
-        guard wantsAlerts, !permissionRequestInFlight else { return }
-        permissionRequestInFlight = ask
-        permissionGeneration += 1
-        let generation = permissionGeneration
+        guard wantsAlerts else { return }
+        guard !permissionRequestInFlight else {
+            if ask { pendingAuthorization = true }
+            return
+        }
+        permissionRequestInFlight = true
         Task {
             let center = UNUserNotificationCenter.current()
             if ask { _ = try? await center.requestAuthorization(options: [.alert, .sound]) }
             let status = await center.notificationSettings().authorizationStatus
-            guard generation == permissionGeneration else { return }
             permissionRequestInFlight = false
+            if pendingAuthorization {
+                pendingAuthorization = false
+                if !ask && status == .notDetermined {
+                    refreshAlertPermission(ask: true)
+                    return
+                }
+            }
             let permission: AlertPermission = switch status {
             case .authorized, .provisional: .allowed
             case .denied: .blocked
@@ -198,7 +225,7 @@ final class AppSettings {
             }
             if permission != alertPermission {
                 alertPermission = permission
-                notifyChanged(refreshDisk: diskAlertEnabled && permission == .allowed)
+                notifyChanged()
             }
         }
     }
@@ -212,9 +239,13 @@ final class AppSettings {
         }
     }
 
-    /// CPU alert threshold (percentage 0-100)
+    /// CPU alert threshold (percentage 5-100)
     var cpuAlertThreshold: Double {
-        didSet { defaults.set(cpuAlertThreshold, forKey: "cpuAlertThreshold") }
+        didSet {
+            guard oldValue != cpuAlertThreshold else { return }
+            defaults.set(cpuAlertThreshold, forKey: "cpuAlertThreshold")
+            notifyChanged(threshold: .cpu)
+        }
     }
 
     /// Notify when memory usage exceeds threshold
@@ -226,9 +257,13 @@ final class AppSettings {
         }
     }
 
-    /// RAM alert threshold (percentage 0-100)
+    /// RAM alert threshold (percentage 5-100)
     var ramAlertThreshold: Double {
-        didSet { defaults.set(ramAlertThreshold, forKey: "ramAlertThreshold") }
+        didSet {
+            guard oldValue != ramAlertThreshold else { return }
+            defaults.set(ramAlertThreshold, forKey: "ramAlertThreshold")
+            notifyChanged(threshold: .ram)
+        }
     }
 
     /// Notify when disk usage reaches the selected percentage.
@@ -236,47 +271,33 @@ final class AppSettings {
         didSet {
             defaults.set(diskAlertEnabled, forKey: "diskAlertEnabled")
             if diskAlertEnabled { refreshAlertPermission(ask: true) }
-            notifyChanged(refreshDisk: diskAlertEnabled)
+            notifyChanged()
         }
     }
 
     var diskAlertThreshold: Double {
         didSet {
+            guard oldValue != diskAlertThreshold else { return }
             defaults.set(diskAlertThreshold, forKey: "diskAlertThreshold")
-            notifyChanged(refreshDisk: diskAlertEnabled)
+            notifyChanged(threshold: .disk)
         }
     }
 
-    private static var isLaunchAtLoginEnabled: Bool {
-        SMAppService.mainApp.status == .enabled
+    private func notifyChanged(threshold: AlertMetric? = nil) {
+        NotificationCenter.default.post(name: .statJackSettingsChanged, object: self,
+                                        userInfo: threshold.map { ["threshold": $0] })
     }
 
-    @discardableResult
-    private func applyLaunchAtLogin(_ enabled: Bool) -> Bool {
-        let service = SMAppService.mainApp
-        do {
-            if enabled {
-                if service.status != .enabled {
-                    try service.register()
-                }
-            } else {
-                if service.status == .enabled {
-                    try service.unregister()
-                }
-            }
-            return true
-        } catch {
-            NSLog("StatJack: launch-at-login update failed: \(error.localizedDescription)")
-            return false
-        }
+    private static func threshold(_ value: Double?, fallback: Double) -> Double {
+        guard let value, value.isFinite else { return fallback }
+        return min(100, max(5, value))
     }
 
-    private func notifyChanged(refreshDisk: Bool = false) {
-        NotificationCenter.default.post(name: .statJackSettingsChanged, object: self, userInfo: ["refreshDisk": refreshDisk])
-    }
-
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = .standard, permission: AlertPermission = .unknown,
+         loginService: any LoginItemService = SMAppService.mainApp) {
+        self.loginService = loginService
         self.defaults = defaults
+        self.alertPermission = permission
 
         // Default: icon only OFF, CPU ON, others OFF
         self.iconOnly = defaults.object(forKey: "iconOnly") as? Bool ?? false
@@ -293,12 +314,12 @@ final class AppSettings {
         self.dockBadgeMetric = dockBadgeMetricRaw.flatMap(DockBadgeMetric.init(rawValue:)) ?? .cpu
         let refreshIntervalRaw = defaults.object(forKey: "menuBarRefreshInterval") as? Double
         self.menuBarRefreshInterval = refreshIntervalRaw.flatMap(MenuBarRefreshInterval.init(rawValue:)) ?? .ten
-        self.launchAtLogin = Self.isLaunchAtLoginEnabled
+        self.loginStatus = loginService.status
         self.cpuAlertEnabled = defaults.object(forKey: "cpuAlertEnabled") as? Bool ?? false
-        self.cpuAlertThreshold = defaults.object(forKey: "cpuAlertThreshold") as? Double ?? 90
+        self.cpuAlertThreshold = Self.threshold(defaults.object(forKey: "cpuAlertThreshold") as? Double, fallback: 90)
         self.ramAlertEnabled = defaults.object(forKey: "ramAlertEnabled") as? Bool ?? false
-        self.ramAlertThreshold = defaults.object(forKey: "ramAlertThreshold") as? Double ?? 85
+        self.ramAlertThreshold = Self.threshold(defaults.object(forKey: "ramAlertThreshold") as? Double, fallback: 85)
         self.diskAlertEnabled = defaults.object(forKey: "diskAlertEnabled") as? Bool ?? false
-        self.diskAlertThreshold = defaults.object(forKey: "diskAlertThreshold") as? Double ?? 90
+        self.diskAlertThreshold = Self.threshold(defaults.object(forKey: "diskAlertThreshold") as? Double, fallback: 90)
     }
 }

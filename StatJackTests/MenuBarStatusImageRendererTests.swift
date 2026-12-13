@@ -11,7 +11,8 @@ struct MenuBarStatusImageRendererTests {
         let reusedImage = renderer.image(for: segments(cpu: "31%"))
         let freshImage = MenuBarStatusImageRenderer().image(for: segments(cpu: "31%"))
 
-        #expect(try #require(reusedImage.tiffRepresentation) == freshImage.tiffRepresentation)
+        let pixels = try #require(reusedImage.tiffRepresentation)
+        #expect(pixels == freshImage.tiffRepresentation)
     }
 
     private func segments(cpu: String) -> [MenuBarMetricSegment] {

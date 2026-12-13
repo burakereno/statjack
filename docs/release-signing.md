@@ -1,6 +1,6 @@
 # Release Signing
 
-StatJack release builds are Developer ID signed and notarized in GitHub Actions. Configure these repository secrets before pushing a release commit to `main`:
+StatJack release builds are Developer ID signed and notarized in GitHub Actions. Run **Build & Release** from the Actions tab on `main` to publish the next patch. Pull requests run tests without signing or publishing. Configure these repository secrets before the first release.
 
 - `MACOS_CERTIFICATE_P12_BASE64`
 - `MACOS_CERTIFICATE_PASSWORD`

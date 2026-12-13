@@ -9,16 +9,19 @@ struct NetworkView: View {
 
     var body: some View {
         MetricCardView(title: "Network", systemImage: AppIcons.network) {
+            let peak = MetricPoint.networkPeak(upload: monitor.netUploadHistory, download: monitor.netDownloadHistory)
             ZStack {
                 SparklineView(
                     values: monitor.netDownloadHistory,
                     color: .green,
+                    maxValue: peak,
                     height: 18,
                     showsFill: false
                 )
                 SparklineView(
                     values: monitor.netUploadHistory,
                     color: .blue.opacity(0.8),
+                    maxValue: peak,
                     height: 18,
                     showsFill: false
                 )
@@ -30,13 +33,13 @@ struct NetworkView: View {
                     speedRow(
                         symbol: "arrow.up",
                         label: "UP",
-                        value: usage.uploadFormatted,
+                        value: net.hasSpeed ? usage.uploadFormatted : "--",
                         color: .blue
                     )
                     speedRow(
                         symbol: "arrow.down",
                         label: "DOWN",
-                        value: usage.downloadFormatted,
+                        value: net.hasSpeed ? usage.downloadFormatted : "--",
                         color: .green
                     )
                 }

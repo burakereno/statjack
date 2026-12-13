@@ -14,7 +14,7 @@ struct UsageAlertTests {
             attempts += 1
             throw Refused.denied
         }
-        await alert.evaluate(value: 92, threshold: 90, authorized: true, now: 2) { attempts += 1 }
+        await alert.evaluate(value: 92, threshold: 90, authorized: true, now: 6) { attempts += 1 }
         await alert.evaluate(value: 92, threshold: 90, authorized: true, now: 3_602) { attempts += 1 }
         #expect(attempts == 2)
     }
@@ -33,6 +33,23 @@ struct UsageAlertTests {
         #expect(count == 2)
         await alert.evaluate(value: levels.0, threshold: levels.0, authorized: true, now: 604) { count += 1 }
         #expect(count == 3)
+    }
+
+    @Test
+    func persistentFailureBacksOffUntilRecovery() async {
+        enum Failure: Error { case rejected }
+        let alert = UsageAlert()
+        var attempts: [Int] = []
+        for second in [0, 1, 2, 5, 10, 34, 35, 120, 155, 300, 1000] {
+            await alert.evaluate(value: 97, threshold: 90, authorized: true, now: Double(second)) {
+                attempts.append(second)
+                throw Failure.rejected
+            }
+        }
+        #expect(attempts == [0, 5, 35, 155])
+        await alert.evaluate(value: 80, threshold: 90, authorized: true, now: 1001) {}
+        await alert.evaluate(value: 91, threshold: 90, authorized: true, now: 1002) { attempts.append(1002) }
+        #expect(attempts.last == 1002)
     }
 
     @Test

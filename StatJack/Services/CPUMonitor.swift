@@ -59,9 +59,23 @@ final class CPUMonitor {
         return CPUSample(cores: cores)
     }
 
-    func apply(_ sample: CPUSample) {
+    private(set) var hasReading = false
+
+    func resetBaseline() {
+        previous = nil
+        totalUsage = 0
+        userUsage = 0
+        systemUsage = 0
+        hasReading = false
+    }
+
+    @discardableResult
+    func apply(_ sample: CPUSample) -> Bool {
         defer { previous = sample }
-        guard let previous, previous.cores.count == sample.cores.count else { return }
+        guard let previous, previous.cores.count == sample.cores.count else {
+            hasReading = false
+            return false
+        }
         var user: UInt64 = 0, system: UInt64 = 0, idle: UInt64 = 0
         for (old, new) in zip(previous.cores, sample.cores) {
             // Mach ticks wrap independently on each core and in each state.
@@ -70,9 +84,11 @@ final class CPUMonitor {
             idle += UInt64(new.idle &- old.idle)
         }
         let total = user + system + idle
-        guard total > 0 else { return }
+        guard total > 0 else { return false }
         userUsage = Double(user) / Double(total) * 100
         systemUsage = Double(system) / Double(total) * 100
-        totalUsage = userUsage + systemUsage
+        totalUsage = Double(user + system) * 100 / Double(total)
+        hasReading = true
+        return true
     }
 }

@@ -34,8 +34,14 @@ if helper.terminationStatus != 0 {
     exit(1)
 }
 let target = installed.resolvingSymlinksInPath().standardizedFileURL.path
-let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).filter {
-    $0.bundleURL?.resolvingSymlinksInPath().standardizedFileURL.path == target
+// Launch Services can register the app shortly after the process appears.
+var running: [NSRunningApplication] = []
+for _ in 0..<50 {
+    running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).filter {
+        $0.bundleURL?.resolvingSymlinksInPath().standardizedFileURL.path == target && $0.isFinishedLaunching
+    }
+    if !running.isEmpty { break }
+    RunLoop.current.run(until: Date().addingTimeInterval(0.1))
 }
 guard !running.isEmpty, !fm.fileExists(atPath: download.path),
       let plist = NSDictionary(contentsOf: installed.appendingPathComponent("Contents/Info.plist")),

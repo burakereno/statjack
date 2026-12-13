@@ -27,9 +27,9 @@
 ## Features
 
 - 📊 **CPU** — total usage with user/system split
-- 🧠 **Memory** — used/total RAM with active / wired / compressed breakdown
+- 🧠 **Memory** — used/total RAM with app / wired / compressed breakdown
 - 💾 **Disk** — show usage, whole free gigabytes, or both in the menu bar. Free space excludes purgeable files; disk alerts use the same measurement
-- 🌐 **Network** — live upload/download speeds and session totals across network interface changes
+- 🌐 **Network** — live upload/download speeds and session totals for observed interfaces. Traffic can be missed if an interface changes while monitoring is paused.
 - 🎮 **GPU** — utilization via IOAccelerator
 - 🌡️ **Thermal state** — public macOS thermal pressure status (normal, elevated, high, critical)
 - 📈 **Sparklines** — compact trend lines for live metrics
@@ -76,11 +76,8 @@ Double-click StatJack to launch it. The app is Developer ID signed and notarized
 git clone https://github.com/burakereno/statjack.git
 cd statjack
 
-# Generate Xcode project
-xcodegen generate
-
-# Build
-xcodebuild -project StatJack.xcodeproj -scheme StatJack -configuration Release build
+# Generate the project and build the app with its update helper
+./scripts/build-app.sh
 ```
 
 ## Tech Stack

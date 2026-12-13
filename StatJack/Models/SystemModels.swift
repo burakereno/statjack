@@ -41,7 +41,7 @@ struct MemoryUsage: Equatable, Sendable {
 
     var usedPercentage: Double {
         guard total > 0 else { return 0 }
-        return Double(used) / Double(total) * 100
+        return Double(used) * 100 / Double(total)
     }
 }
 
@@ -56,7 +56,7 @@ struct DiskUsage: Equatable, Sendable {
 
     var usedPercentage: Double {
         guard total > 0 else { return 0 }
-        return Double(used) / Double(total) * 100
+        return Double(used) * 100 / Double(total)
     }
 }
 
@@ -73,6 +73,15 @@ struct NetworkUsage: Equatable, Sendable {
 
     var downloadFormatted: String {
         Formatters.formatBytesPerSecond(downloadSpeed)
+    }
+}
+
+struct MetricPoint: Equatable {
+    let time: TimeInterval
+    let value: Double
+
+    static func networkPeak(upload: [Self], download: [Self]) -> Double {
+        max(upload.map(\.value).max() ?? 0, download.map(\.value).max() ?? 0, 1)
     }
 }
 

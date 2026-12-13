@@ -20,7 +20,7 @@ struct CPUView: View {
         } content: {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(alignment: .firstTextBaseline, spacing: 1) {
-                    Text("\(Int(cpu.totalUsage))")
+                    Text(cpu.hasReading ? "\(Int(cpu.totalUsage))" : "--")
                         .font(.system(size: 22, weight: .bold, design: .monospaced))
                         .foregroundStyle(AppColors.usageColor(for: cpu.totalUsage))
                         .contentTransition(.numericText())
@@ -30,7 +30,7 @@ struct CPUView: View {
                         .foregroundStyle(.secondary)
                 }
 
-                UsageBarView(percentage: cpu.totalUsage, height: 7)
+                UsageBarView(percentage: cpu.hasReading ? cpu.totalUsage : 0, height: 7)
 
                 HStack(spacing: 12) {
                     legendItem(color: .blue, label: "USR", value: cpu.userUsage)
@@ -50,7 +50,7 @@ struct CPUView: View {
                 .font(.system(size: 9, weight: .semibold, design: .monospaced))
                 .foregroundStyle(.tertiary)
                 .tracking(0.5)
-            Text(String(format: "%.1f%%", value))
+            Text(cpu.hasReading ? String(format: "%.1f%%", value) : "--")
                 .font(.system(size: 10, weight: .medium, design: .monospaced))
                 .foregroundStyle(.secondary)
         }

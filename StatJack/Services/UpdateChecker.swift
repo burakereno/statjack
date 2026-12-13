@@ -15,12 +15,19 @@ final class UpdateChecker {
     private static let appBundleName = "StatJack.app"
     private static let executableName = "StatJack"
     private static let checkInterval: TimeInterval = 2 * 60 * 60
-    private static let minimumManualCheckInterval: TimeInterval = 30 * 60
-    private var lastCheckInstant: ContinuousClock.Instant?
+    private static let automaticInterval: TimeInterval = 30 * 60
 
     private(set) var latestVersion: String?
     private(set) var downloadURL: URL?
-    private var manifestURL: URL?
+    private var manifest: UpdateManifest?
+    private var retryAfter: Date?
+    private(set) var lastSuccessfulCheck: Date?
+    private(set) var lastCheckSucceeded = false
+    private(set) var installing = false
+    typealias Request = @Sendable (URL, Bool) async throws -> (URL, Data)
+    private let request: Request
+    private let installedVersion: String?
+    private let now: () -> Date
     private(set) var isChecking = false
     private(set) var isDownloading = false
     private(set) var downloadProgress: Double = 0
@@ -29,36 +36,55 @@ final class UpdateChecker {
     private(set) var lastCheckCompletedAt: Date?
 
     var currentVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0"
+        installedVersion ?? Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0"
     }
 
     var updateAvailable: Bool {
-        guard isProductionBuild else { return false }
+        guard checksEnabled else { return false }
         guard let latestVersion else { return false }
         return Self.compare(latestVersion, isNewerThan: currentVersion)
     }
 
     var isUpToDate: Bool {
-        guard let latestVersion, lastError == nil else { return false }
+        guard lastCheckSucceeded, let latestVersion, lastError == nil else { return false }
         return !Self.compare(latestVersion, isNewerThan: currentVersion)
     }
 
-    private var timer: Timer?
-    private var progressObservation: NSKeyValueObservation?
+    @ObservationIgnored private var timer: Timer?
+    @ObservationIgnored private var progressObservation: NSKeyValueObservation?
 
     private var isProductionBuild: Bool {
         Bundle.main.bundleIdentifier == Self.productionBundleIdentifier
             && Bundle.main.object(forInfoDictionaryKey: "StatJackDistribution") as? Bool == true
     }
 
-    private init() {}
+    var checksEnabled: Bool { isProductionBuild || installedVersion != nil }
+
+    init(installedVersion: String? = nil, now: @escaping () -> Date = Date.init,
+         request: @escaping Request = { try await UpdateHTTP.request(url: $0, head: $1) }) {
+        self.installedVersion = installedVersion
+        self.request = request
+        self.now = now
+    }
 
     func start() {
         guard isProductionBuild else { return }
         timer?.invalidate()
+        if let expected = UserDefaults.standard.string(forKey: "pendingUpdateVersion") {
+            UserDefaults.standard.removeObject(forKey: "pendingUpdateVersion")
+            if Self.compare(expected, isNewerThan: currentVersion) {
+                lastError = "StatJack couldn’t finish installing \(expected). You’re still on \(currentVersion)."
+                scheduleChecks()
+                return
+            }
+        }
+        scheduleChecks()
         Task { @MainActor in
             await UpdateChecker.shared.checkForUpdates(force: false, reportsErrors: false)
         }
+    }
+
+    private func scheduleChecks() {
         timer = Timer.scheduledTimer(withTimeInterval: Self.checkInterval, repeats: true) { _ in
             Task { @MainActor in
                 await UpdateChecker.shared.checkForUpdates(force: false, reportsErrors: false)
@@ -78,39 +104,63 @@ final class UpdateChecker {
     }
 
     private func checkForUpdates(force: Bool, reportsErrors: Bool) async {
-        guard isProductionBuild, !isChecking else { return }
-
-        let start = ContinuousClock.now
-        if !force,
-           let lastCheckInstant,
-           lastCheckInstant.duration(to: start) < .seconds(Self.minimumManualCheckInterval)
-        {
+        guard checksEnabled, !isChecking, !isDownloading, !installing else { return }
+        let start = now()
+        if let retryAfter, start < retryAfter {
+            if reportsErrors { lastError = UpdateError.retryLater(0).localizedDescription }
+            return
+        }
+        if let lastCheckedAt, start.timeIntervalSince(lastCheckedAt) < (force ? 5 : Self.automaticInterval),
+           start >= lastCheckedAt {
+            if reportsErrors && !lastCheckSucceeded { lastError = lastFailure }
             return
         }
 
-        lastCheckedAt = Date()
-        lastCheckInstant = start
+        lastCheckedAt = start
         isChecking = true
-        if reportsErrors {
-            lastError = nil
+        lastCheckSucceeded = false
+        if reportsErrors { lastError = nil }
+        defer {
+            lastCheckCompletedAt = now()
+            isChecking = false
         }
-
         do {
-            let releaseInfo = try await Self.fetchLatestReleaseInfo()
-            latestVersion = releaseInfo.version
-            downloadURL = releaseInfo.downloadURL
-            manifestURL = releaseInfo.manifestURL
-            lastError = nil
-        } catch {
-            if reportsErrors {
-                lastError = error.localizedDescription
+            let url = URL(string: "https://github.com/\(Self.owner)/\(Self.repo)/releases/latest")!
+            let (resolved, _) = try await request(url, true)
+            let info = try Self.releaseInfo(fromResolvedLatestURL: resolved)
+            var validated: UpdateManifest?
+            if Self.compare(info.version, isNewerThan: currentVersion) {
+                _ = try await request(info.downloadURL, true)
+                let (_, data) = try await request(info.manifestURL, false)
+                guard data.count <= UpdateHTTP.manifestLimit,
+                      let metadata = try? JSONDecoder().decode(UpdateManifest.self, from: data) else {
+                    throw UpdateError.invalidManifest
+                }
+                try UpdateSecurity.validate(manifest: metadata, expectedVersion: info.version,
+                                            expectedAsset: Self.assetName,
+                                            expectedBundleIdentifier: Self.productionBundleIdentifier)
+                validated = metadata
             }
+            latestVersion = info.version
+            downloadURL = validated == nil ? nil : info.downloadURL
+            manifest = validated
+            lastError = nil
+            lastFailure = nil
+            lastSuccessfulCheck = now()
+            lastCheckSucceeded = true
+        } catch {
+            recordFailure(error, visible: reportsErrors)
         }
+    }
 
-        try? await ContinuousClock().sleep(until: start.advanced(by: .milliseconds(500)))
+    @ObservationIgnored private var lastFailure: String?
 
-        lastCheckCompletedAt = Date()
-        isChecking = false
+    private func recordFailure(_ error: Error, visible: Bool) {
+        if case UpdateError.retryLater(let interval) = error {
+            retryAfter = now().addingTimeInterval(interval)
+        }
+        lastFailure = error.localizedDescription
+        if visible { lastError = lastFailure }
     }
 
     func downloadAndInstall() {
@@ -123,9 +173,13 @@ final class UpdateChecker {
             lastError = UpdateError.notInstalled.localizedDescription
             return
         }
-        guard !isDownloading else { return }
+        guard !isDownloading, !isChecking, !installing else { return }
+        if let retryAfter, now() < retryAfter {
+            lastError = UpdateError.retryLater(0).localizedDescription
+            return
+        }
 
-        guard let downloadURL, let manifestURL, let latestVersion else {
+        guard updateAvailable, let downloadURL, let manifest, let latestVersion else {
             lastError = "Update download is unavailable."
             return
         }
@@ -134,9 +188,12 @@ final class UpdateChecker {
         downloadProgress = 0
         lastError = nil
 
-        let task = URLSession.shared.downloadTask(with: downloadURL) { [weak self] tmpURL, response, error in
+        let task = UpdateHTTP.session.downloadTask(with: downloadURL) { [weak self] tmpURL, response, error in
             // URLSession owns tmpURL only until this callback returns.
-            let retained = Result { try Self.retainDownload(at: tmpURL, response: response, error: error) }
+            let retained = Result {
+                if let response, !UpdateHTTP.accepts(response.url) { throw UpdateError.badResponse }
+                return try Self.retainDownload(at: tmpURL, response: response, error: error)
+            }
             Task { @MainActor in
                 guard let self else {
                     if case .success(let file) = retained {
@@ -145,6 +202,8 @@ final class UpdateChecker {
                     return
                 }
                 defer {
+                    self.progressObservation?.invalidate()
+                    self.progressObservation = nil
                     self.isDownloading = false
                     self.downloadProgress = 0
                 }
@@ -153,12 +212,11 @@ final class UpdateChecker {
                 do {
                     destination = try retained.get()
                 } catch {
-                    self.lastError = error.localizedDescription
+                    self.recordFailure(error, visible: true)
                     return
                 }
 
                 do {
-                    let manifest = try await Self.fetchManifest(at: manifestURL)
                     let assetName = Self.assetName
                     let bundleIdentifier = Self.productionBundleIdentifier
                     try await Task.detached {
@@ -177,14 +235,14 @@ final class UpdateChecker {
                     )
                 } catch {
                     try? FileManager.default.removeItem(at: destination.deletingLastPathComponent())
-                    self.lastError = error.localizedDescription
+                    self.recordFailure(error, visible: true)
                 }
             }
         }
 
         progressObservation = task.progress.observe(\.fractionCompleted) { [weak self] progress, _ in
             Task { @MainActor in
-                self?.downloadProgress = progress.fractionCompleted
+                if self?.isDownloading == true { self?.downloadProgress = progress.fractionCompleted }
             }
         }
         task.resume()
@@ -192,8 +250,12 @@ final class UpdateChecker {
 
     nonisolated static func retainDownload(at url: URL?, response: URLResponse?, error: Error?) throws -> URL {
         if let error { throw error }
-        guard let url, let http = response as? HTTPURLResponse,
-              (200..<300).contains(http.statusCode) else { throw UpdateError.badResponse }
+        guard let url, let http = response as? HTTPURLResponse else { throw UpdateError.badResponse }
+        if http.statusCode == 429 || http.statusCode == 503 { try UpdateHTTP.check(http) }
+        guard http.statusCode == 200 else { throw UpdateError.badResponse }
+        let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        guard size > 0 else { throw UpdateError.badResponse }
+        guard size <= UpdateHTTP.imageLimit else { throw UpdateError.tooLarge }
         let fm = FileManager.default
         let directory = fm.temporaryDirectory.appendingPathComponent("statjack-update-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -210,15 +272,33 @@ final class UpdateChecker {
     private func installUpdate(dmgURL: URL, expectedVersion: String, expectedSHA256: String) throws {
         let currentBundle = URL(fileURLWithPath: Bundle.main.bundlePath)
         guard currentBundle.path.hasPrefix("/Applications/") else { throw UpdateError.notInstalled }
-        try UpdateSecurity.launchInstaller(
+        let installer = try UpdateSecurity.launchInstaller(
             parentPID: ProcessInfo.processInfo.processIdentifier, dmgURL: dmgURL, targetURL: currentBundle,
             expectedBundleIdentifier: Self.productionBundleIdentifier, expectedVersion: expectedVersion,
             appBundleName: Self.appBundleName, executableName: Self.executableName, expectedSHA256: expectedSHA256
         )
 
+        installing = true
         Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 300_000_000)
-            NSApp.terminate(nil)
+            let work = dmgURL.deletingLastPathComponent()
+            let deadline = ContinuousClock.now.advanced(by: .seconds(120))
+            while installer.isRunning, ContinuousClock.now < deadline {
+                if FileManager.default.fileExists(atPath: work.appendingPathComponent("ready").path) {
+                    UserDefaults.standard.set(expectedVersion, forKey: "pendingUpdateVersion")
+                    NSApp.terminate(nil)
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(250))
+            }
+            installing = false
+            if installer.isRunning {
+                lastError = "Update preparation timed out. StatJack will keep running."
+            } else {
+                let error = try? String(contentsOf: work.appendingPathComponent("error"), encoding: .utf8)
+                lastError = error?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    ?? "Couldn’t start the update. Check your Applications folder permissions and try again."
+                try? FileManager.default.removeItem(at: work)
+            }
         }
     }
 
@@ -235,84 +315,22 @@ final class UpdateChecker {
         return false
     }
 
-    private static func fetchLatestReleaseInfo() async throws -> UpdateReleaseInfo {
-        let latestURL = URL(string: "https://github.com/\(owner)/\(repo)/releases/latest")!
-        var request = URLRequest(url: latestURL, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData)
-        request.httpMethod = "HEAD"
-        request.timeoutInterval = 12
-        request.setValue("text/html", forHTTPHeaderField: "Accept")
-        request.setValue("StatJack-UpdateChecker", forHTTPHeaderField: "User-Agent")
-
-        let (_, response) = try await URLSession.shared.data(for: request)
-        guard let httpResponse = response as? HTTPURLResponse else {
-            throw UpdateError.badResponse
-        }
-        guard (200..<300).contains(httpResponse.statusCode) else {
-            throw UpdateError.badStatus(httpResponse.statusCode)
-        }
-        guard let resolvedURL = httpResponse.url else {
-            throw UpdateError.missingVersion
-        }
-
-        let releaseInfo = try releaseInfo(fromResolvedLatestURL: resolvedURL)
-        try await validateDownloadURL(releaseInfo.downloadURL, assetName: assetName)
-        try await validateDownloadURL(releaseInfo.manifestURL, assetName: manifestName)
-        return releaseInfo
-    }
-
     static func releaseInfo(fromResolvedLatestURL url: URL) throws -> UpdateReleaseInfo {
         let path = url.pathComponents
         guard url.scheme == "https", url.host == "github.com", path.count == 6,
               Array(path.prefix(5)) == ["/", owner, repo, "releases", "tag"],
-              let tag = path.last, tag.range(of: #"^v?[0-9]+\.[0-9]+\.[0-9]+$"#, options: .regularExpression) != nil else {
+              let tag = path.last,
+              url.absoluteString == "https://github.com/\(owner)/\(repo)/releases/tag/\(tag)",
+              tag.range(of: #"^v(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$"#,
+                        options: .regularExpression) != nil else {
             throw UpdateError.missingVersion
         }
 
-        let version = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
-        guard !version.isEmpty else {
-            throw UpdateError.missingVersion
-        }
+        let version = String(tag.dropFirst())
 
         let downloadURL = URL(string: "https://github.com/\(owner)/\(repo)/releases/download/\(tag)/\(assetName)")!
         let manifestURL = URL(string: "https://github.com/\(owner)/\(repo)/releases/download/\(tag)/\(manifestName)")!
         return UpdateReleaseInfo(version: version, downloadURL: downloadURL, manifestURL: manifestURL)
-    }
-
-    private static func fetchManifest(at url: URL) async throws -> UpdateManifest {
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData)
-        request.timeoutInterval = 15
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue("StatJack-UpdateChecker", forHTTPHeaderField: "User-Agent")
-
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let httpResponse = response as? HTTPURLResponse,
-              (200..<300).contains(httpResponse.statusCode)
-        else {
-            throw UpdateError.badResponse
-        }
-        do {
-            return try JSONDecoder().decode(UpdateManifest.self, from: data)
-        } catch {
-            throw UpdateError.invalidManifest
-        }
-    }
-
-    private static func validateDownloadURL(_ url: URL, assetName: String) async throws {
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData)
-        request.httpMethod = "HEAD"
-        request.timeoutInterval = 12
-        request.setValue("StatJack-UpdateChecker", forHTTPHeaderField: "User-Agent")
-
-        let (_, response) = try await URLSession.shared.data(for: request)
-        guard let httpResponse = response as? HTTPURLResponse else {
-            throw UpdateError.badResponse
-        }
-        if httpResponse.statusCode == 404 {
-            throw UpdateError.missingAsset(assetName)
-        }
-        guard (200..<300).contains(httpResponse.statusCode) else {
-            throw UpdateError.badStatus(httpResponse.statusCode)
-        }
     }
 
     private static func parse(_ value: String) -> [Int] {
@@ -329,9 +347,15 @@ enum UpdateError: LocalizedError, Equatable {
     case missingAsset(String)
     case missingVersion
     case invalidManifest
+    case tooLarge
+    case retryLater(TimeInterval)
 
     var errorDescription: String? {
         switch self {
+        case .tooLarge:
+            return "The update exceeds the download limit."
+        case .retryLater:
+            return "GitHub is busy. Try again later."
         case .notInstalled:
             return "Move StatJack to Applications before updating."
         case .badResponse:

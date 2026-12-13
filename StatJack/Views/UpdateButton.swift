@@ -9,7 +9,10 @@ struct UpdateButton: View {
             updater.downloadAndInstall()
         }) {
             HStack(spacing: 4) {
-                if updater.isDownloading {
+                if updater.installing {
+                    Text("Installing…")
+                        .font(.caption)
+                } else if updater.isDownloading {
                     Image(systemName: "arrow.down.circle")
                         .font(.system(size: 10, weight: .semibold))
                     Text("\(Int(updater.downloadProgress * 100))%")
@@ -30,11 +33,7 @@ struct UpdateButton: View {
             }
         }
         .buttonStyle(.plain)
-        .disabled(updater.isDownloading)
-        .onHover { hovering in
-            if hovering && !updater.isDownloading { NSCursor.pointingHand.push() }
-            else { NSCursor.pop() }
-        }
+        .disabled(updater.isDownloading || updater.installing || updater.isChecking)
         .help(updater.isDownloading ? "Downloading update…" : "Download StatJack \(version)")
     }
 }

@@ -21,7 +21,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
     private var popover: NSPopover!
     private var monitor: SystemMonitor!
     private var eventMonitor: Any?
-    private var lastMenuBarState: MenuBarState?
+    private var lastMenuBarSegments: [MenuBarMetricSegment]?
     private var currentActivationPolicy: NSApplication.ActivationPolicy?
     private var isSettingsVisible = false
     private var lastDockBadgeLabel: String?
@@ -32,15 +32,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
 
     private let activeInterval: TimeInterval = 2.0
 
-    private struct MenuBarState: Equatable {
-        let iconOnly: Bool
-        let showCPU: Bool
-        let showRAM: Bool
-        let showDisk: Bool
-        let showNetwork: Bool
-        let segments: [MenuBarMetricSegment]
-    }
-
     func applicationWillFinishLaunching(_ notification: Notification) {
         applyActivationPolicy()
     }
@@ -48,6 +39,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
     func applicationDidFinishLaunching(_ notification: Notification) {
         UNUserNotificationCenter.current().delegate = self
         monitor = SystemMonitor()
+        monitor.refreshNow()
         applyActivationPolicy()
 
         popover = NSPopover()
@@ -58,25 +50,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
             width: StatJackPopoverLayout.width,
             height: StatJackPopoverLayout.initialHeight
         )
-        popover.contentViewController = NSHostingController(
-            rootView: ContentView(
-                monitor: monitor,
-                onSettingsVisibilityChanged: { [weak self] visible in
-                    self?.settingsVisibilityChanged(visible)
-                },
-                onPreferredHeightChange: { [weak self] height in
-                    self?.updatePopoverHeight(height)
-                }
-            )
-                .frame(width: StatJackPopoverLayout.width)
-        )
-
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        let initialSegments = menuBarSegments()
+        statusItem = NSStatusBar.system.statusItem(withLength: menuBarWidth(for: initialSegments))
 
         if let button = statusItem.button {
             button.action = #selector(togglePopover(_:))
             button.target = self
-            updateMenuBarButton()
+            button.imagePosition = .imageOnly
+            button.title = ""
+            button.setAccessibilityLabel("StatJack")
+            renderMenuBar(initialSegments)
         }
         updateDockBadge()
 
@@ -95,15 +78,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         [.banner, .list, .sound]
     }
 
+    func applicationDidBecomeActive(_ notification: Notification) {
+        AppSettings.shared.refreshLoginStatus()
+        AppSettings.shared.refreshAlertPermission()
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         NotificationCenter.default.removeObserver(self)
         monitor?.stopMonitoring()
+        UpdateChecker.shared.stop()
     }
 
     @objc private func settingsChanged(_ note: Notification) {
+        if let metric = note.userInfo?["threshold"] as? AlertMetric {
+            monitor.thresholdChanged(metric)
+            return
+        }
         applyActivationPolicy()
         updateMonitoringMode()
-        monitor.refreshNow(forceDisk: note.userInfo?["refreshDisk"] as? Bool == true)
+        monitor.refreshNow()
         updateMenuBarButton()
         updateDockBadge()
     }
@@ -115,6 +108,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
 
     // MARK: - Popover
 
+    private func preparePanel() {
+        guard popover.contentViewController == nil else { return }
+        let controller = NSHostingController(
+            rootView: ContentView(
+                monitor: monitor,
+                onSettingsVisibilityChanged: { [weak self] visible in
+                    self?.settingsVisibilityChanged(visible)
+                },
+                onPreferredHeightChange: { [weak self] height in
+                    self?.updatePopoverHeight(height)
+                }
+            )
+                .frame(width: StatJackPopoverLayout.width)
+        )
+        controller.sizingOptions = []
+        popover.contentViewController = controller
+    }
+
     @objc private func togglePopover(_ sender: AnyObject?) {
         guard let button = statusItem.button else { return }
 
@@ -123,6 +134,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         } else {
             AppSettings.shared.refreshAlertPermission()
             NSApp.activate(ignoringOtherApps: true)
+            preparePanel()
             applyPreferredPopoverHeight(for: button.window?.screen)
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             updateMonitoringMode()
@@ -135,7 +147,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
 
     private func updatePopoverHeight(_ preferredHeight: CGFloat) {
         preferredPopoverHeight = preferredHeight
-        applyPreferredPopoverHeight(for: statusItem.button?.window?.screen)
+        Task { @MainActor [weak self] in
+            guard let self, self.popover.isShown else { return }
+            self.applyPreferredPopoverHeight(for: self.statusItem.button?.window?.screen)
+        }
     }
 
     private func applyPreferredPopoverHeight(for screen: NSScreen?) {
@@ -262,26 +277,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
 
     // MARK: - Update Menu Bar
 
-    func updateMenuBarButton() {
-        performMenuBarUpdate()
-    }
-
-    @MainActor
-    private func performMenuBarUpdate() {
-        guard let button = statusItem.button else { return }
-
+    private func menuBarSegments() -> [MenuBarMetricSegment] {
         let settings = AppSettings.shared
-        let showIconOnly = MenuBarDisplay.showIconOnly(
-            iconOnly: settings.iconOnly,
-            showCPU: settings.showCPU,
-            showRAM: settings.showRAM,
-            showDisk: settings.showDisk,
-            showDiskFree: settings.showDiskFree,
-            showNetwork: settings.showNetwork,
-            showGPU: settings.showGPU,
-            showTemperature: settings.showTemperature
-        )
-        let segments = MenuBarDisplay.metricSegments(
+        return MenuBarDisplay.metricSegments(
             iconOnly: settings.iconOnly,
             showCPU: settings.showCPU,
             showRAM: settings.showRAM,
@@ -298,35 +296,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
             gpu: monitor.menuBarGPU,
             temp: monitor.menuBarTemp
         )
-        let state = MenuBarState(
-            iconOnly: showIconOnly,
-            showCPU: settings.showCPU,
-            showRAM: settings.showRAM,
-            showDisk: settings.showDisk,
-            showNetwork: settings.showNetwork,
-            segments: segments
-        )
-
-        guard state != lastMenuBarState else { return }
-        lastMenuBarState = state
-
-        if showIconOnly || segments.isEmpty {
-            statusItem.length = NSStatusItem.squareLength
-            button.image = NSImage(systemSymbolName: AppIcons.app,
-                                   accessibilityDescription: "StatJack")
-            button.image?.isTemplate = true
-            button.imagePosition = .imageOnly
-            button.title = ""
-        } else {
-            let image = statusImageRenderer.image(for: segments)
-            statusItem.length = image.size.width
-            button.image = image
-            button.needsDisplay = true
-            button.imagePosition = .imageOnly
-            button.title = ""
-        }
     }
 
+    private func menuBarWidth(for segments: [MenuBarMetricSegment]) -> CGFloat {
+        segments.isEmpty ? NSStatusItem.squareLength : MenuBarDisplay.contentWidth(for: segments)
+    }
+
+    private func updateMenuBarButton() {
+        renderMenuBar(menuBarSegments())
+    }
+
+    private func renderMenuBar(_ segments: [MenuBarMetricSegment]) {
+        guard segments != lastMenuBarSegments, let button = statusItem.button else { return }
+        lastMenuBarSegments = segments
+        button.setAccessibilityValue(segments.map(\.spokenValue).joined(separator: ", "))
+        let width = menuBarWidth(for: segments)
+        if statusItem.length != width { statusItem.length = width }
+        if segments.isEmpty {
+            button.image = NSImage(systemSymbolName: AppIcons.app, accessibilityDescription: "StatJack")
+            button.image?.isTemplate = true
+        } else {
+            button.image = statusImageRenderer.image(for: segments)
+        }
+    }
 }
 
 private final class DockBadgeView: NSView {

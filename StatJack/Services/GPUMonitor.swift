@@ -9,7 +9,7 @@ final class GPUMonitor {
     var utilization: Double?
 
     func apply(_ value: Double?) {
-        utilization = value
+        utilization = value.flatMap { $0.isFinite ? min(100, max(0, $0)) : nil }
     }
 
     /// Reads "Device Utilization %" off the IOAccelerator service. Cheap

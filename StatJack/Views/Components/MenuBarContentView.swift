@@ -1,11 +1,19 @@
 import AppKit
-import SwiftUI
 
 struct MenuBarMetricSegment: Equatable, Identifiable {
     let id: String
     let symbolName: String
     let text: String
     let width: CGFloat
+
+    var spokenValue: String {
+        let label = ["cpu": "CPU", "ram": "Memory", "disk": "Disk", "network": "Network",
+                     "gpu": "GPU", "temp": "Thermal state"][id] ?? id
+        let value = text.replacingOccurrences(of: "↑", with: "upload ")
+            .replacingOccurrences(of: "↓", with: "download ")
+            .replacingOccurrences(of: "--", with: "unavailable")
+        return "\(label) \(value)"
+    }
 }
 
 @MainActor
@@ -120,86 +128,5 @@ enum MenuBarDisplay {
         let segmentWidths = segments.reduce(CGFloat.zero) { $0 + $1.width }
         let spacings = CGFloat(max(segments.count - 1, 0)) * segmentSpacing
         return ceil(segmentWidths + spacings + (horizontalPadding * 2))
-    }
-}
-
-struct MenuBarContentView: View {
-    let iconOnly: Bool
-    let showCPU: Bool
-    let showRAM: Bool
-    let showDisk: Bool
-    let showDiskFree: Bool
-    let showNetwork: Bool
-    let cpu: String
-    let ram: String
-    let disk: String
-    let diskFree: String
-    let net: String
-
-    private var showIconOnly: Bool {
-        MenuBarDisplay.showIconOnly(
-            iconOnly: iconOnly,
-            showCPU: showCPU,
-            showRAM: showRAM,
-            showDisk: showDisk,
-            showDiskFree: showDiskFree,
-            showNetwork: showNetwork,
-            showGPU: false,
-            showTemperature: false
-        )
-    }
-
-    private var segments: [MenuBarMetricSegment] {
-        MenuBarDisplay.metricSegments(
-            iconOnly: iconOnly,
-            showCPU: showCPU,
-            showRAM: showRAM,
-            showDisk: showDisk,
-            showDiskFree: showDiskFree,
-            showNetwork: showNetwork,
-            showGPU: false,
-            showTemperature: false,
-            cpu: cpu,
-            ram: ram,
-            disk: disk,
-            diskFree: diskFree,
-            net: net,
-            gpu: "",
-            temp: ""
-        )
-    }
-
-    var body: some View {
-        if showIconOnly {
-            Image(systemName: AppIcons.app)
-                .font(.system(size: 13))
-                .frame(width: MenuBarDisplay.iconOnlyWidth, height: MenuBarDisplay.statusHeight)
-        } else {
-            HStack(spacing: MenuBarDisplay.segmentSpacing) {
-                ForEach(segments) { segment in
-                    HStack(spacing: MenuBarDisplay.iconTextSpacing) {
-                        Image(systemName: segment.symbolName)
-                            .font(.system(size: MenuBarDisplay.metricIconPointSize, weight: .medium))
-                            .frame(width: MenuBarDisplay.metricIconWidth)
-                        Text(segment.text)
-                            .font(.system(
-                                size: MenuBarDisplay.metricTextPointSize,
-                                weight: .medium,
-                                design: .monospaced
-                            ))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.9)
-                            .frame(
-                                width: segment.width
-                                    - MenuBarDisplay.metricIconWidth
-                                    - MenuBarDisplay.iconTextSpacing,
-                                alignment: .leading
-                            )
-                    }
-                    .frame(width: segment.width, alignment: .leading)
-                }
-            }
-            .frame(width: MenuBarDisplay.contentWidth(for: segments), height: MenuBarDisplay.statusHeight)
-        }
     }
 }

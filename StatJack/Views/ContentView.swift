@@ -34,7 +34,7 @@ struct ContentView: View {
             ZStack {
                 if showSettings {
                     ScrollView {
-                        SettingsView(monitor: monitor)
+                        SettingsView()
                             .padding(.horizontal, 12)
                             .padding(.top, 10)
                             .padding(.bottom, 12)
@@ -87,14 +87,24 @@ struct ContentView: View {
 
             Divider().opacity(0.5)
 
-            // Footer
-            footerView
-                .onGeometryChange(for: CGFloat.self) { proxy in
-                    proxy.size.height
-                } action: { height in
-                    footerHeight = height
-                    reportPreferredHeight()
+            VStack(spacing: 0) {
+                if let error = updater.lastError {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 14)
+                        .padding(.top, 6)
                 }
+                footerView
+            }
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.height
+            } action: { height in
+                footerHeight = height
+                reportPreferredHeight()
+            }
         }
     }
 
@@ -131,10 +141,7 @@ struct ContentView: View {
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
-                .onHover { hovering in
-                    if hovering { NSCursor.pointingHand.push() }
-                    else { NSCursor.pop() }
-                }
+                .accessibilityLabel("Open Activity Monitor")
                 .help("Open Activity Monitor")
 
                 Button(action: {
@@ -148,10 +155,7 @@ struct ContentView: View {
                         .contentTransition(.symbolEffect(.replace))
                 }
                 .buttonStyle(.plain)
-                .onHover { hovering in
-                    if hovering { NSCursor.pointingHand.push() }
-                    else { NSCursor.pop() }
-                }
+                .accessibilityLabel(showSettings ? "Close Settings" : "Settings")
                 .help(showSettings ? "Close Settings" : "Settings")
             }
         }
@@ -180,7 +184,11 @@ struct ContentView: View {
             if updater.updateAvailable, let latest = updater.latestVersion {
                 UpdateButton(version: latest)
             } else {
-                footerVersionStatus
+                if updater.checksEnabled {
+                    footerVersionStatus
+                } else {
+                    Text("Version \(appVersion)").font(.caption).foregroundStyle(.secondary)
+                }
             }
 
             Button(action: {
@@ -197,10 +205,6 @@ struct ContentView: View {
                     }
             }
             .buttonStyle(.plain)
-            .onHover { hovering in
-                if hovering { NSCursor.pointingHand.push() }
-                else { NSCursor.pop() }
-            }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
@@ -219,19 +223,10 @@ struct ContentView: View {
             }
             .buttonStyle(.plain)
             .disabled(updater.isChecking)
+            .accessibilityLabel("Check for updates")
             .help(updater.isChecking ? "Checking for Updates" : "Check for Updates")
-            .onHover { hovering in
-                if hovering && !updater.isChecking { NSCursor.pointingHand.push() }
-                else { NSCursor.pop() }
-            }
 
-            Text("Version \(appVersion)")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(.secondary)
-                .opacity(showFooterUpToDate || updater.isChecking ? 0 : 1)
-                .overlay(alignment: .leading) {
-                    footerUpdateStatusText
-                }
+            footerUpdateStatusText
         }
         .animation(.snappy(duration: 0.18), value: updater.isChecking)
         .animation(.snappy(duration: 0.18), value: updater.lastCheckCompletedAt)
@@ -251,14 +246,14 @@ struct ContentView: View {
             Text("Checking")
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(.tertiary)
-        } else if updater.lastError != nil {
-            Text("Check failed")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(.red)
-        } else if showFooterUpToDate {
+        } else if showFooterUpToDate && updater.isUpToDate {
             Text("Up to date")
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(.green)
+        } else {
+            Text("Version \(appVersion)")
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(.secondary)
         }
     }
 }
@@ -283,7 +278,6 @@ private struct SummaryRibbonView: View {
         let cpuUsage = monitor.cpuMonitor.totalUsage
         let ramUsage = monitor.memoryMonitor.memoryUsage.usedPercentage
         let diskUsage = monitor.diskMonitor.diskUsage.usedPercentage
-        let networkUsage = monitor.networkMonitor.networkUsage
         let gpuUsage = monitor.gpuMonitor.utilization
         let thermalCondition = monitor.thermalMonitor.condition
 
@@ -291,7 +285,7 @@ private struct SummaryRibbonView: View {
             SummaryMetric(
                 id: "cpu",
                 label: "CPU",
-                value: "\(Int(cpuUsage))%",
+                value: monitor.menuBarCPU,
                 systemImage: AppIcons.cpu,
                 color: AppColors.usageColor(for: cpuUsage)
             ),
@@ -312,7 +306,7 @@ private struct SummaryRibbonView: View {
             SummaryMetric(
                 id: "network",
                 label: "NET",
-                value: "↑\(Formatters.formatSpeedCompact(networkUsage.uploadSpeed)) ↓\(Formatters.formatSpeedCompact(networkUsage.downloadSpeed))",
+                value: monitor.menuBarNet,
                 systemImage: AppIcons.network,
                 color: .cyan
             ),

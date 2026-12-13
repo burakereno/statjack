@@ -15,6 +15,15 @@ final class NetworkMonitor {
     @ObservationIgnored
     private var previous: NetworkSample?
 
+    private(set) var hasSpeed = false
+    @ObservationIgnored private var paused = true
+
+    // Preserve the byte counters across pauses, but start a new speed window.
+    func pause() {
+        paused = true
+        hasSpeed = false
+    }
+
     func apply(_ sample: NetworkSample) {
         if let previous {
             let elapsed = sample.timestamp - previous.timestamp
@@ -26,11 +35,14 @@ final class NetworkMonitor {
                 if current.bytesOut >= old.bytesOut { sent += current.bytesOut - old.bytesOut }
             }
             networkUsage = NetworkUsage(
-                uploadSpeed: Double(sent) / elapsed, downloadSpeed: Double(received) / elapsed,
+                uploadSpeed: paused ? 0 : Double(sent) / elapsed,
+                downloadSpeed: paused ? 0 : Double(received) / elapsed,
                 totalUploaded: networkUsage.totalUploaded + sent,
                 totalDownloaded: networkUsage.totalDownloaded + received
             )
         }
+        hasSpeed = previous != nil && !paused
+        paused = false
         previous = sample
     }
 
@@ -48,6 +60,14 @@ final class NetworkMonitor {
                 if errno == ENOMEM { continue }
                 return nil
             }
+            guard let names = if_nameindex() else { return nil }
+            defer { if_freenameindex(names) }
+            var byIndex = [UInt32: String]()
+            var entry = names
+            while entry.pointee.if_index != 0, let name = entry.pointee.if_name {
+                byIndex[entry.pointee.if_index] = String(cString: name)
+                entry = entry.advanced(by: 1)
+            }
             return bytes.withUnsafeBytes { raw in
                 var offset = 0
                 var counters: [String: InterfaceCounters] = [:]
@@ -62,9 +82,7 @@ final class NetworkMonitor {
                     let flags = msg.ifm_flags
                     guard (flags & (IFF_UP | IFF_RUNNING)) == (IFF_UP | IFF_RUNNING),
                           (flags & IFF_LOOPBACK) == 0 else { continue }
-                    var buffer = [CChar](repeating: 0, count: Int(IF_NAMESIZE))
-                    guard if_indextoname(UInt32(msg.ifm_index), &buffer) != nil else { continue }
-                    let name = String(cString: buffer)
+                    guard let name = byIndex[UInt32(msg.ifm_index)] else { continue }
                     guard !["awdl", "llw", "bridge", "utun"].contains(where: name.hasPrefix) else { continue }
                     counters["\(msg.ifm_index):\(name)"] = InterfaceCounters(
                         bytesIn: msg.ifm_data.ifi_ibytes, bytesOut: msg.ifm_data.ifi_obytes
