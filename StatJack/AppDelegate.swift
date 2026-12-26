@@ -36,6 +36,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         applyActivationPolicy()
     }
 
+    private func confirmUpdateLaunch() {
+        let args = CommandLine.arguments
+        guard let index = args.firstIndex(of: "--statjack-update"), args.indices.contains(index + 1),
+              let nonce = UUID(uuidString: args[index + 1]),
+              let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String else { return }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("statjack-update-" + nonce.uuidString)
+        let fields = [nonce.uuidString, version, Bundle.main.bundleURL.resolvingSymlinksInPath().path, String(getpid())]
+        let receipt = Data((fields.joined(separator: "\n") + "\n").utf8)
+        try? receipt.write(to: directory.appendingPathComponent("started"), options: .withoutOverwriting)
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         UNUserNotificationCenter.current().delegate = self
         monitor = SystemMonitor()
@@ -71,6 +82,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
 
         AppSettings.shared.refreshAlertPermission(ask: AppSettings.shared.wantsAlerts)
         UpdateChecker.shared.start()
+        confirmUpdateLaunch()
     }
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
@@ -141,7 +153,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
             monitor.refreshNow()
             focusPopoverWindow()
             startEventMonitor()
-            Task { await UpdateChecker.shared.checkForUpdates() }
+            Task { await UpdateChecker.shared.checkForUpdates(force: true) }
         }
     }
 

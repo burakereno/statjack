@@ -103,7 +103,16 @@ final class UpdateChecker {
         await checkForUpdates(force: force, reportsErrors: force)
     }
 
+    private let flight = UpdateFlight()
+
     private func checkForUpdates(force: Bool, reportsErrors: Bool) async {
+        if !reportsErrors && updateAvailable { return }
+        await flight.run(manual: reportsErrors) { [self] in
+            await performCheck(force: force, reportsErrors: reportsErrors)
+        }
+    }
+
+    private func performCheck(force: Bool, reportsErrors: Bool) async {
         guard checksEnabled, !isChecking, !isDownloading, !installing else { return }
         let start = now()
         if let retryAfter, start < retryAfter {
@@ -149,7 +158,7 @@ final class UpdateChecker {
             lastSuccessfulCheck = now()
             lastCheckSucceeded = true
         } catch {
-            recordFailure(error, visible: reportsErrors)
+            recordFailure(error, visible: flight.report)
         }
     }
 
@@ -376,4 +385,22 @@ struct UpdateReleaseInfo: Equatable {
     let version: String
     let downloadURL: URL
     let manifestURL: URL
+}
+
+@MainActor
+final class UpdateFlight {
+    private var inFlight: Task<Void, Never>?
+    private(set) var report = false
+    func run(manual: Bool, operation: @escaping @MainActor () async -> Void) async {
+        if let inFlight {
+            report = report || manual
+            await inFlight.value
+            return
+        }
+        report = manual
+        let task = Task { await operation() }
+        inFlight = task
+        await task.value
+        inFlight = nil
+    }
 }
