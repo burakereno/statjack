@@ -6,9 +6,10 @@ let fm = FileManager.default
 guard ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true",
       let scratch = ProcessInfo.processInfo.environment["RUNNER_TEMP"],
       CommandLine.arguments.count == 5 else { exit(2) }
-let root = URL(fileURLWithPath: scratch).appendingPathComponent("update-smoke-\(UUID().uuidString)")
-let download = root.appendingPathComponent("download")
+let root = URL(fileURLWithPath: scratch).resolvingSymlinksInPath().appendingPathComponent("update-smoke-\(UUID().uuidString)")
+let download = fm.temporaryDirectory.appendingPathComponent("statjack-update-\(UUID().uuidString)")
 let installed = root.appendingPathComponent("StatJack.app")
+try fm.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
 try fm.createDirectory(at: download, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
 let dmg = download.appendingPathComponent("StatJack.dmg")
 try fm.copyItem(at: URL(fileURLWithPath: CommandLine.arguments[1]), to: dmg)
